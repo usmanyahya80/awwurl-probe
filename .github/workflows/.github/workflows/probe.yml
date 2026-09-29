@@ -3,13 +3,13 @@
 # Repository → Settings → Secrets and variables → Actions:
 #   AW_SITE  = https://awwurl.com
 #   AW_TOKEN = <API token from WP admin → Awwurl>
-# Runs hourly, checks up to 5,000 hosts from the site's target list with curl, and posts results back.
-# Region label "US" (GitHub hosted runners are in the US).
+# Every 15 minutes it checks the monitored set (the curated lists plus sites opened in the last two days) with curl and
+# posts the results back. The runner reports the data centre it ran from, shown on the site as a city.
 
 name: awwurl probe
 on:
   schedule:
-    - cron: '7 * * * *'
+    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 jobs:
@@ -19,8 +19,9 @@ jobs:
     steps:
       - name: Fetch targets
         run: |
-          curl -sS -H "Authorization: Bearer ${{ secrets.AW_TOKEN }}" "${{ secrets.AW_SITE }}/wp-json/aw/v1/targets?limit=5000&offset=$(( ( $(date +%H) % 4 ) * 5000 ))" > targets.json
-          jq -r '.hosts[]' targets.json > hosts.txt
+          # The monitored set only: curated lists first, then recently opened sites, at most 500.
+          curl -sS --fail -H "Authorization: Bearer ${{ secrets.AW_TOKEN }}" "${{ secrets.AW_SITE }}/wp-json/aw/v1/targets?tier=popular&limit=500" > targets.json
+          jq -r '.hosts[]' targets.json | awk '!seen[$0]++' > hosts.txt
           wc -l hosts.txt
       - name: Check hosts
         run: |
@@ -43,13 +44,16 @@ jobs:
           }
           export -f check
           xargs -a hosts.txt -P 40 -I{} bash -c 'check "$@"' _ {} > results.jsonl
-          jq -s '{source:"gh",region:"US",results:.}' results.jsonl > payload.json
+          # Where did this runner actually run? Ask Cloudflare for the nearest data centre code (e.g. IAD); the site shows it as a city.
+          REGION=$(curl -s --max-time 5 https://www.cloudflare.com/cdn-cgi/trace | grep '^colo=' | cut -d= -f2); REGION=${REGION:-US}
+          echo "REGION=$REGION" >> "$GITHUB_ENV"
+          jq -s --arg r "$REGION" '{source:"gh",region:$r,results:.}' results.jsonl > payload.json
           jq '.results | length' payload.json
       - name: Post results
         run: |
           # Split into chunks of 1,000 so no single request is too large for shared hosting.
           jq -c '.results | _nwise(1000)' payload.json | while read -r chunk; do
-            echo "{\"source\":\"gh\",\"region\":\"US\",\"results\":$chunk}" > chunk.json
+            echo "{\"source\":\"gh\",\"region\":\"${REGION:-US}\",\"results\":$chunk}" > chunk.json
             curl -sS -X POST -H "Authorization: Bearer ${{ secrets.AW_TOKEN }}" -H "Content-Type: application/json" --data @chunk.json "${{ secrets.AW_SITE }}/wp-json/aw/v1/ingest"
             echo
           done
