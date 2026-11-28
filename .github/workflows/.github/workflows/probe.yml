@@ -5,6 +5,9 @@
 #   AW_TOKEN = <API token from WP admin → Awwurl>
 # Every 15 minutes it checks the monitored set (the curated lists plus sites opened in the last two days) with curl and
 # posts the results back. The runner reports the data centre it ran from, shown on the site as a city.
+# GitHub switches scheduled workflows off after 60 days without a commit, so once a week the last step writes a
+# timestamp file to the repository; that commit keeps the schedule alive. The workflow needs "Read and write
+# permissions" under Settings -> Actions -> General -> Workflow permissions for that step to work.
 
 name: awwurl probe
 on:
@@ -12,11 +15,16 @@ on:
     - cron: '*/15 * * * *'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   probe:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
       - name: Fetch targets
         run: |
           # The monitored set only: curated lists first, then recently opened sites, at most 500.
@@ -57,3 +65,13 @@ jobs:
             curl -sS -X POST -H "Authorization: Bearer ${{ secrets.AW_TOKEN }}" -H "Content-Type: application/json" --data @chunk.json "${{ secrets.AW_SITE }}/wp-json/aw/v1/ingest"
             echo
           done
+      - name: Keep the schedule alive
+        # GitHub disables cron workflows in repositories with no commits for 60 days. One small commit a week prevents that.
+        run: |
+          if [ -f .keepalive ] && [ $(( $(date +%s) - $(date -d "$(cat .keepalive)" +%s 2>/dev/null || echo 0) )) -lt 604800 ]; then echo "keepalive fresh"; exit 0; fi
+          date -u +%Y-%m-%dT%H:%M:%SZ > .keepalive
+          git config user.name "awwurl-probe"
+          git config user.email "probe@awwurl.com"
+          git add .keepalive
+          git commit -m "keepalive" >/dev/null
+          git push
